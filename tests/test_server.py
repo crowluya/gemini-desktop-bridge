@@ -157,6 +157,15 @@ server.run_helper(folder, Path(sys.argv[3]))
             input=source + "\n" + fixture, text=True, check=True, timeout=30,
         )
 
+    def test_swift_model_menu_resolution_and_rotation(self):
+        project = Path(__file__).resolve().parents[1]
+        source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
+        fixture = (project / "tests/model_menu/main.swift").read_text(encoding="utf-8")
+        subprocess.run(
+            ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
+            input=source + "\n" + fixture, text=True, check=True, timeout=30,
+        )
+
     def test_helper_exit_without_response_is_not_timeout(self):
         helper = Path(self.tmp.name) / "fake.app"
         helper.mkdir()
