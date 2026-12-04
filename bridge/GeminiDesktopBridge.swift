@@ -118,6 +118,105 @@ func parseQuotaLabels(_ labelGroups: [[String]]) -> (fiveHour: [String: Any], we
     )
 }
 
+struct ModelOption: Equatable {
+    let name: String
+    let available: Bool
+    let selected: Bool
+}
+
+struct ModelMenuRow {
+    let role: String
+    let hasValue: Bool
+    let labels: [String]
+    let enabled: Bool?
+    let selected: Bool
+}
+
+struct PopoverCandidate<Element> {
+    let element: Element
+    let rows: [ModelMenuRow]
+}
+
+struct ModelRotationState: Hashable {
+    let model: String
+    let selectorDescription: String
+}
+
+func parseModelOptions(_ rows: [ModelMenuRow]) -> [ModelOption]? {
+    // Current Gemini exposes model rows as plain buttons. The separate
+    // thinking-level control is a button with AXValue.
+    let buttons = rows.filter { $0.role == "AXButton" && !$0.hasValue }
+    let options = buttons.compactMap { item -> ModelOption? in
+        guard let name = item.labels.first(where: { !$0.isEmpty }),
+              let available = item.enabled else { return nil }
+        return ModelOption(name: name, available: available, selected: item.selected)
+    }
+    guard !options.isEmpty, options.count == buttons.count,
+          Set(options.map(\.name)).count == options.count,
+          options.filter(\.selected).count == 1 else {
+        return nil
+    }
+    return options
+}
+
+func selectModelMenuPopover<Element>(
+    selectorPopovers: [PopoverCandidate<Element>],
+    windowPopovers: [PopoverCandidate<Element>]
+) -> (element: Element, options: [ModelOption]?)? {
+    let candidates = selectorPopovers + windowPopovers
+    guard !candidates.isEmpty else { return nil }
+    for candidate in candidates {
+        if let options = parseModelOptions(candidate.rows) {
+            return (candidate.element, options)
+        }
+    }
+    return (candidates[0].element, nil)
+}
+
+func selectedModelOption(in options: [ModelOption]) throws -> String {
+    guard let model = options.first(where: { $0.selected && $0.available }) else {
+        throw BridgeError("model_unavailable", "Gemini's current model is unavailable. Select an available model in Gemini and retry.")
+    }
+    return model.name
+}
+
+func rotateModels(
+    requested: String?,
+    initialOptions: [ModelOption],
+    initialDescription: String,
+    advance: () throws -> (options: [ModelOption], selectorDescription: String)
+) throws -> (selected: String, available: Set<String>, options: [ModelOption]) {
+    let initial = try selectedModelOption(in: initialOptions)
+    var available: Set<String> = [initial]
+    if requested == initial {
+        return (initial, available, initialOptions)
+    }
+    let initialState = ModelRotationState(model: initial, selectorDescription: initialDescription)
+    var visitedStates: Set<ModelRotationState> = [initialState]
+    let maxSteps = max(initialOptions.count * 6, 24)
+    for _ in 0..<maxSteps {
+        let step = try advance()
+        let current = try selectedModelOption(in: step.options)
+        let state = ModelRotationState(model: current, selectorDescription: step.selectorDescription)
+        if state == initialState {
+            if requested == nil {
+                return (initial, available, step.options)
+            }
+            let models = initialOptions.filter { available.contains($0.name) }.map(\.name).joined(separator: " / ")
+            throw BridgeError("model_unavailable", "That exact model label is unavailable in this mode. Available: \(models).")
+        }
+        guard initialOptions.contains(where: { $0.name == current }),
+              visitedStates.insert(state).inserted else {
+            break
+        }
+        available.insert(current)
+        if current == requested {
+            return (current, available, step.options)
+        }
+    }
+    throw BridgeError("model_menu_unrecognized", "Gemini's model rotation could not be verified.")
+}
+
 final class Gemini {
     private let request: Request
     private let armedURL: URL
@@ -482,51 +581,121 @@ final class Gemini {
         }
     }
 
-    private struct ModelOption {
-        let name: String
-        let available: Bool
-        let selected: Bool
+    private func modelMenuScope() -> AXUIElement? {
+        mainWindow() ?? window()
+    }
+
+    private func modelSelectorButton(in scope: AXUIElement? = nil) -> AXUIElement? {
+        let items = (scope ?? modelMenuScope()).map { nodes($0) } ?? self.items()
+        return button(items, ["tab_stop_model_selector"])
+    }
+
+    private func modelMenuRows(in popover: AXUIElement) -> [ModelMenuRow] {
+        nodes(popover).map { item in
+            ModelMenuRow(
+                role: label(item, "AXRole"),
+                hasValue: attr(item, "AXValue") != nil,
+                labels: labels(item),
+                enabled: attr(item, "AXEnabled") as? Bool,
+                selected: (attr(item, "AXSelected") as? Bool) == true
+            )
+        }
+    }
+
+    private func popovers(in rootElement: AXUIElement) -> [AXUIElement] {
+        nodes(rootElement).filter { label($0, "AXRole") == "AXPopover" }
+    }
+
+    private func modelMenuPopovers(in scope: AXUIElement, selector: AXUIElement?) -> (selector: [AXUIElement], window: [AXUIElement]) {
+        // Fresh composers expose the model picker popover beneath the selector
+        // button, whereas existing conversations attach it as a sibling inside
+        // the window's split group.
+        let selectorList = selector.map { popovers(in: $0) } ?? []
+        let windowList = popovers(in: scope).filter { candidate in
+            !selectorList.contains { CFEqual($0, candidate) }
+        }
+        return (selectorList, windowList)
+    }
+
+    private func modelPopoverCandidate(_ popover: AXUIElement) -> PopoverCandidate<AXUIElement> {
+        PopoverCandidate(element: popover, rows: modelMenuRows(in: popover))
+    }
+
+    private func isPopoverOpen(_ popover: AXUIElement) -> Bool? {
+        guard let scope = modelMenuScope() else { return nil }
+        let current = modelMenuPopovers(in: scope, selector: modelSelectorButton(in: scope))
+        return (current.selector + current.window).contains { CFEqual($0, popover) }
     }
 
     private func modelMenu() throws -> (AXUIElement, [ModelOption]) {
-        let selector = try matchingButton(["tab_stop_model_selector"])
-        try press(selector)
-        let popover = try waitFor("model_menu_missing", "Gemini did not expose the model picker.", seconds: 4) {
-            button(self.items(), ["tab_stop_model_selector"]).flatMap {
-                nodes($0).first { label($0, "AXRole") == "AXPopover" }
+        let selector = try waitFor(
+            "control_missing",
+            "Gemini did not expose the expected control (tab_stop_model_selector). Check login, modal dialogs, and app language.",
+            seconds: 4
+        ) {
+            self.modelSelectorButton()
+        }
+        if let scope = modelMenuScope() {
+            let existing = modelMenuPopovers(in: scope, selector: selector)
+            if let match = selectModelMenuPopover(
+                selectorPopovers: existing.selector.map(modelPopoverCandidate),
+                windowPopovers: existing.window.map(modelPopoverCandidate)
+            ), let options = match.options {
+                return (match.element, options)
             }
         }
-
-        // Current Gemini exposes model rows as plain buttons. The separate
-        // thinking-level control is a button with AXValue.
-        let rows = nodes(popover).filter {
-            label($0, "AXRole") == "AXButton" && attr($0, "AXValue") == nil
+        let priorPopovers = modelMenuScope().map { scope -> [AXUIElement] in
+            let current = modelMenuPopovers(in: scope, selector: selector)
+            return current.selector + current.window
+        } ?? []
+        try press(selector)
+        var observedUnrecognized: AXUIElement?
+        do {
+            return try waitFor("model_menu_missing", "Gemini did not expose the model picker.", seconds: 4) {
+                guard let scope = self.modelMenuScope() else { return nil }
+                let currentSelector = self.modelSelectorButton(in: scope) ?? selector
+                let current = self.modelMenuPopovers(in: scope, selector: currentSelector)
+                let newSelector = current.selector.filter { item in
+                    !priorPopovers.contains { CFEqual($0, item) }
+                }
+                let newWindow = current.window.filter { item in
+                    !priorPopovers.contains { CFEqual($0, item) }
+                }
+                guard let match = selectModelMenuPopover(
+                    selectorPopovers: newSelector.map(self.modelPopoverCandidate),
+                    windowPopovers: newWindow.map(self.modelPopoverCandidate)
+                ) else { return nil }
+                if let options = match.options {
+                    return (match.element, options)
+                }
+                observedUnrecognized = match.element
+                return nil
+            }
+        } catch let error as BridgeError where error.code == "model_menu_missing" {
+            if let unrecognized = observedUnrecognized {
+                try? closeModelMenu(unrecognized)
+                throw BridgeError("model_menu_unrecognized", "Gemini's actual model rows or selected state could not be verified.")
+            }
+            throw error
         }
-        let options = rows.compactMap { item -> ModelOption? in
-            guard let name = labels(item).first(where: { !$0.isEmpty }),
-                  let available = attr(item, "AXEnabled") as? Bool else { return nil }
-            let selected = (attr(item, "AXSelected") as? Bool) == true
-            return ModelOption(name: name, available: available, selected: selected)
-        }
-        guard !options.isEmpty, options.count == rows.count,
-              Set(options.map(\.name)).count == options.count,
-              options.filter(\.selected).count == 1 else {
-            try? closeModelMenu(popover)
-            throw BridgeError("model_menu_unrecognized", "Gemini's actual model rows or selected state could not be verified.")
-        }
-        return (popover, options)
     }
 
     private func closeModelMenu(_ popover: AXUIElement) throws {
-        if AXUIElementPerformAction(popover, "AXCancel" as CFString) != .success {
+        if AXUIElementPerformAction(popover, "AXCancel" as CFString) == .success {
+            if (try? waitFor("model_menu_still_open", "Gemini did not close its model picker.", seconds: 1.5, {
+                self.isPopoverOpen(popover) == false ? true : nil
+            })) == true {
+                return
+            }
+        }
+        if isPopoverOpen(popover) != false {
             try activateGemini()
-            if nodes(popover).contains(where: { label($0, "AXRole") == "AXPopover" }) {
+            if isPopoverOpen(popover) != false {
                 try key(53)
             }
         }
         _ = try waitFor("model_menu_still_open", "Gemini did not close its model picker.", seconds: 2) {
-            guard let selector = button(self.items(), ["tab_stop_model_selector"]) else { return nil as Bool? }
-            return nodes(selector).contains { label($0, "AXRole") == "AXPopover" } ? nil : true
+            self.isPopoverOpen(popover) == false ? true : nil
         }
     }
 
@@ -537,15 +706,22 @@ final class Gemini {
     }
 
     private func selectedModel(in options: [ModelOption]) throws -> String {
-        guard let model = options.first(where: { $0.selected && $0.available }) else {
-            throw BridgeError("model_unavailable", "Gemini's current model is unavailable. Select an available model in Gemini and retry.")
-        }
-        return model.name
+        try selectedModelOption(in: options)
+    }
+
+    private func selectorDescription() -> String {
+        modelSelectorButton().map { label($0, "AXDescription") } ?? ""
     }
 
     private func advanceModel() throws {
         try activateGemini()
-        let selector = try matchingButton(["tab_stop_model_selector"])
+        let selector = try waitFor(
+            "control_missing",
+            "Gemini did not expose the expected control (tab_stop_model_selector). Check login, modal dialogs, and app language.",
+            seconds: 4
+        ) {
+            self.modelSelectorButton()
+        }
         let help = label(selector, "AXHelp")
         guard help.contains("⇧⌘]") || help.contains("⌘⇧]") else {
             throw BridgeError("model_cycle_unavailable", "Gemini did not advertise the Next Model shortcut.")
@@ -555,29 +731,24 @@ final class Gemini {
         // can be true because pressing them opens the upgrade page.
         try key(30, flags: [.maskShift, .maskCommand])
         _ = try? waitFor("model_cycle_unchanged", "Gemini did not switch models.", seconds: 0.8) {
-            guard let current = button(self.items(), ["tab_stop_model_selector"]),
+            guard let current = self.modelSelectorButton(),
                   label(current, "AXDescription") != previous else { return nil as Bool? }
             return true
         }
     }
 
-    private func chooseModel(_ name: String?) throws -> (selected: String, available: Set<String>) {
-        let options = try readModels()
-        let initial = try selectedModel(in: options)
-        var available: Set<String> = [initial]
-        if name == initial { return (initial, available) }
-        for _ in options {
-            try advanceModel()
-            let current = try selectedModel(in: readModels())
-            if current == initial {
-                if name == nil { return (initial, available) }
-                let models = options.filter { available.contains($0.name) }.map(\.name).joined(separator: " / ")
-                throw BridgeError("model_unavailable", "That exact model label is unavailable in this mode. Available: \(models).")
-            }
-            guard options.contains(where: { $0.name == current }), available.insert(current).inserted else { break }
-            if current == name { return (current, available) }
+    private func chooseModel(_ name: String?) throws -> (selected: String, available: Set<String>, options: [ModelOption]) {
+        let initialOptions = try readModels()
+        let initialDescription = selectorDescription()
+        return try rotateModels(
+            requested: name,
+            initialOptions: initialOptions,
+            initialDescription: initialDescription
+        ) {
+            try self.advanceModel()
+            let options = try self.readModels()
+            return (options, self.selectorDescription())
         }
-        throw BridgeError("model_menu_unrecognized", "Gemini's model rotation could not be verified.")
     }
 
     func usageQuota() throws -> [String: Any] {
@@ -651,12 +822,11 @@ final class Gemini {
     func listModels() throws -> [String: Any] {
         try prepareComposer()
         let selection = try chooseModel(nil)
-        let options = try readModels()
         return [
             "status": "ready",
             "mode": request.mode ?? "task",
             "selected": selection.selected,
-            "models": options.filter { selection.available.contains($0.name) }
+            "models": selection.options.filter { selection.available.contains($0.name) }
                 .map { ["label": $0.name, "available": true, "selected": $0.selected] }
         ]
     }
