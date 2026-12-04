@@ -180,11 +180,26 @@ func selectedModelOption(in options: [ModelOption]) throws -> String {
     return model.name
 }
 
+func selectorModelToken(_ description: String) -> String? {
+    let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，、()（）"))
+    return trimmed.components(separatedBy: delimiters).first { !$0.isEmpty }
+}
+
+func inferModelFromSelectorDescription(_ description: String, in options: [ModelOption]) -> String? {
+    guard let token = selectorModelToken(description) else { return nil }
+    let matches = options.filter { $0.name.localizedCaseInsensitiveContains(token) }
+    guard matches.count == 1, matches[0].available else { return nil }
+    return matches[0].name
+}
+
 func rotateModels(
     requested: String?,
     initialOptions: [ModelOption],
     initialDescription: String,
-    advance: () throws -> (options: [ModelOption], selectorDescription: String)
+    advance: () throws -> String,
+    readCurrentOptions: () throws -> [ModelOption]
 ) throws -> (selected: String, available: Set<String>, options: [ModelOption]) {
     let initial = try selectedModelOption(in: initialOptions)
     var available: Set<String> = [initial]
@@ -195,12 +210,27 @@ func rotateModels(
     var visitedStates: Set<ModelRotationState> = [initialState]
     let maxSteps = max(initialOptions.count * 6, 24)
     for _ in 0..<maxSteps {
-        let step = try advance()
-        let current = try selectedModelOption(in: step.options)
-        let state = ModelRotationState(model: current, selectorDescription: step.selectorDescription)
+        let description = try advance()
+        if !initialDescription.isEmpty, description == initialDescription {
+            if requested == nil {
+                return (initial, available, initialOptions)
+            }
+            let models = initialOptions.filter { available.contains($0.name) }.map(\.name).joined(separator: " / ")
+            throw BridgeError("model_unavailable", "That exact model label is unavailable in this mode. Available: \(models).")
+        }
+        var stepOptions: [ModelOption]?
+        let current: String
+        if let inferred = inferModelFromSelectorDescription(description, in: initialOptions) {
+            current = inferred
+        } else {
+            let observed = try readCurrentOptions()
+            stepOptions = observed
+            current = try selectedModelOption(in: observed)
+        }
+        let state = ModelRotationState(model: current, selectorDescription: description)
         if state == initialState {
             if requested == nil {
-                return (initial, available, step.options)
+                return (initial, available, stepOptions ?? initialOptions)
             }
             let models = initialOptions.filter { available.contains($0.name) }.map(\.name).joined(separator: " / ")
             throw BridgeError("model_unavailable", "That exact model label is unavailable in this mode. Available: \(models).")
@@ -211,7 +241,12 @@ func rotateModels(
         }
         available.insert(current)
         if current == requested {
-            return (current, available, step.options)
+            let verifiedOptions = try stepOptions ?? readCurrentOptions()
+            let verified = try selectedModelOption(in: verifiedOptions)
+            guard verified == requested else {
+                break
+            }
+            return (verified, available, verifiedOptions)
         }
     }
     throw BridgeError("model_menu_unrecognized", "Gemini's model rotation could not be verified.")
@@ -713,7 +748,7 @@ final class Gemini {
         modelSelectorButton().map { label($0, "AXDescription") } ?? ""
     }
 
-    private func advanceModel() throws {
+    private func advanceModel() throws -> String {
         try activateGemini()
         let selector = try waitFor(
             "control_missing",
@@ -730,11 +765,12 @@ final class Gemini {
         // Gemini's Next Model shortcut skips locked rows. Their AXEnabled flag
         // can be true because pressing them opens the upgrade page.
         try key(30, flags: [.maskShift, .maskCommand])
-        _ = try? waitFor("model_cycle_unchanged", "Gemini did not switch models.", seconds: 0.8) {
-            guard let current = self.modelSelectorButton(),
-                  label(current, "AXDescription") != previous else { return nil as Bool? }
-            return true
+        let updated = try? waitFor("model_cycle_unchanged", "Gemini did not switch models.", seconds: 0.8) {
+            guard let current = self.modelSelectorButton() else { return nil as String? }
+            let description = label(current, "AXDescription")
+            return description != previous ? description : nil
         }
+        return updated ?? selectorDescription()
     }
 
     private func chooseModel(_ name: String?) throws -> (selected: String, available: Set<String>, options: [ModelOption]) {
@@ -743,12 +779,10 @@ final class Gemini {
         return try rotateModels(
             requested: name,
             initialOptions: initialOptions,
-            initialDescription: initialDescription
-        ) {
-            try self.advanceModel()
-            let options = try self.readModels()
-            return (options, self.selectorDescription())
-        }
+            initialDescription: initialDescription,
+            advance: { try self.advanceModel() },
+            readCurrentOptions: { try self.readModels() }
+        )
     }
 
     func usageQuota() throws -> [String: Any] {
