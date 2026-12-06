@@ -84,6 +84,96 @@ class ServerTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     server.call("gemini_release", {"task_id": "first", "confirmed": True})
 
+    def test_research_keeps_planning_and_starting_separate(self):
+        args = {"task_id": "research", "message": "Compare two public gardens"}
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery",
+            return_value={"status": "running", "phase": "planning"},
+        ) as submit:
+            result = server.call("gemini_submit_research", args)
+            self.assertEqual(result["mode"], "research")
+            self.assertEqual(submit.call_args.kwargs["mode"], "research")
+            self.assertIsNone(submit.call_args.kwargs["directory"])
+            with self.assertRaises(ValueError):
+                server.call("gemini_start_research", {"task_id": "research"})
+            submit.assert_called_once()
+
+        with mock.patch.object(
+            server, "invoke", return_value={"status": "running", "phase": "research_plan_ready"},
+        ) as query:
+            result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["phase"], "research_plan_ready")
+            self.assertEqual(query.call_args.args[0], "query")
+            self.assertFalse(query.call_args.kwargs["researchStarted"])
+
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery",
+            return_value={"status": "helper_timeout", "may_have_submitted": True},
+        ) as start:
+            result = server.call("gemini_start_research", {"task_id": "research"})
+            self.assertEqual(result["phase"], "research_start_unconfirmed")
+            self.assertEqual(server.call("gemini_start_research", {"task_id": "research"}), result)
+            start.assert_called_once()
+
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Report"}) as query:
+            result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["reply"], "Report")
+            self.assertTrue(query.call_args.kwargs["researchStarted"])
+
+    def test_unavailable_research_never_reports_a_submitted_question(self):
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery",
+            return_value={"status": "deep_research_unavailable", "may_have_submitted": False},
+        ):
+            result = server.call("gemini_submit_research", {"task_id": "research", "message": "A question"})
+        self.assertEqual(result["status"], "not_submitted")
+        self.assertEqual(result["code"], "deep_research_unavailable")
+
+    def test_native_research_report_is_terminal_without_a_chat_reply(self):
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery", return_value={"status": "running"},
+        ):
+            server.call("gemini_submit_research", {"task_id": "research", "message": "A question"})
+            with mock.patch.object(
+                server, "invoke",
+                return_value={"status": "result_unavailable", "detail": "Open the research report in Gemini."},
+            ):
+                result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["phase"], "research_report_ready")
+            self.assertNotIn("reply", result)
+            next_chat = server.call("gemini_submit_chat", {"task_id": "next", "message": "Hello"})
+            self.assertEqual(next_chat["status"], "running")
+
+    def test_research_completion_acknowledgement_requires_a_started_plan(self):
+        acknowledgement = {
+            "status": "attention_required",
+            "detail": "I've completed your research. Feel free to ask me follow-up questions or request changes.",
+        }
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery", return_value={"status": "running"},
+        ):
+            server.call("gemini_submit_research", {"task_id": "research", "message": "A question"})
+            with mock.patch.object(server, "invoke", return_value=acknowledgement.copy()):
+                result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["status"], "attention_required")
+
+            with mock.patch.object(
+                server, "invoke", return_value={"status": "running", "phase": "research_plan_ready"},
+            ):
+                server.call("gemini_get_result", {"task_id": "research"})
+            server.call("gemini_start_research", {"task_id": "research"})
+        with mock.patch.object(
+            server, "invoke", return_value={"status": "attention_required", "detail": "Review a dialog in Gemini."},
+        ):
+            result = server.call("gemini_get_result", {"task_id": "research"})
+        self.assertEqual(result["status"], "attention_required")
+        with mock.patch.object(server, "invoke", return_value=acknowledgement.copy()):
+            result = server.call("gemini_get_result", {"task_id": "research"})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["phase"], "research_report_ready")
+        self.assertNotIn("reply", result)
+
     def test_timeout_preserves_armed_file_until_exit_and_never_resubmits(self):
         helper = Path(self.tmp.name) / "fake.app"
         helper.mkdir()
@@ -152,6 +242,15 @@ server.run_helper(folder, Path(sys.argv[3]))
         project = Path(__file__).resolve().parents[1]
         source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
         fixture = (project / "tests/quota/main.swift").read_text(encoding="utf-8")
+        subprocess.run(
+            ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
+            input=source + "\n" + fixture, text=True, check=True, timeout=30,
+        )
+
+    def test_swift_model_menu_resolution_and_rotation(self):
+        project = Path(__file__).resolve().parents[1]
+        source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
+        fixture = (project / "tests/model_menu/main.swift").read_text(encoding="utf-8")
         subprocess.run(
             ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
             input=source + "\n" + fixture, text=True, check=True, timeout=30,

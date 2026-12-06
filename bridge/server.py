@@ -36,6 +36,10 @@ def schema(properties, required=()):
 ID = {"type": "string", "description": "Unique caller-provided ID. Reuse it for retries of the same request."}
 MESSAGE = {"type": "string", "description": "Message or task for the signed-in Gemini Desktop app."}
 TIMEOUT = {"type": "integer", "minimum": 30, "maximum": 3600, "default": 300}
+RESEARCH_TIMEOUT = 1200
+RESEARCH_CANVAS_ACKNOWLEDGEMENT = (
+    "I've completed your research. Feel free to ask me follow-up questions or request changes."
+)
 MODEL = {
     "type": "string",
     "description": "Optional exact model label returned by gemini_list_models for the same mode. Use the entire label.",
@@ -58,6 +62,19 @@ TOOLS = [
         "name": "gemini_submit_chat",
         "description": "Start a fresh regular Gemini Desktop conversation, or continue an existing chat conversation via continue_from_task_id, and submit one message. Poll gemini_get_result for the reply.",
         "inputSchema": schema({"task_id": ID, "message": MESSAGE, "timeout_seconds": TIMEOUT, "model": MODEL, "continue_from_task_id": CONTINUE_FROM}, ["task_id", "message"]),
+    },
+    {
+        "name": "gemini_submit_research",
+        "description": "Submit a question in the official Gemini Desktop Deep Research tool. Poll gemini_get_result until phase is research_plan_ready, then call gemini_start_research with the same task ID.",
+        "inputSchema": schema({
+            "task_id": ID, "message": MESSAGE,
+            "timeout_seconds": dict(TIMEOUT, default=RESEARCH_TIMEOUT),
+        }, ["task_id", "message"]),
+    },
+    {
+        "name": "gemini_start_research",
+        "description": "Start the prepared Deep Research plan exactly once. Continue polling gemini_get_result with the same task ID.",
+        "inputSchema": schema({"task_id": ID}, ["task_id"]),
     },
     {
         "name": "gemini_list_models",
@@ -118,6 +135,7 @@ def invoke(action, budget, **request):
     deadline = time.time() + budget
     folder = Path(tempfile.mkdtemp(prefix="call-", dir=SUPPORT))
     worker = None
+    may_submit = action in {"submit", "start_research"}
     try:
         with (folder / "caller.lock").open("w") as caller:
             fcntl.flock(caller, fcntl.LOCK_EX)
@@ -131,7 +149,7 @@ def invoke(action, budget, **request):
                     start_new_session=True,
                 )
             except OSError as error:
-                return {"status": "helper_launch_uncertain", "detail": str(error), "may_have_submitted": action == "submit"}
+                return {"status": "helper_launch_uncertain", "detail": str(error), "may_have_submitted": may_submit}
             threading.Thread(target=worker.wait, daemon=True).start()
             response = folder / "response.json"
             exit_status = folder / "exit.json"
@@ -146,22 +164,22 @@ def invoke(action, budget, **request):
                     if exit_result["returncode"]:
                         return {
                             "status": "helper_launch_failed", "detail": exit_result["detail"],
-                            "may_have_submitted": action == "submit",
+                            "may_have_submitted": may_submit,
                         }
                     return {
                         "status": "helper_exited_without_response",
                         "detail": "The Accessibility helper exited without writing a response.",
-                        "may_have_submitted": action == "submit" and (folder / "armed").is_file(),
+                        "may_have_submitted": may_submit and (folder / "armed").is_file(),
                     }
                 time.sleep(0.12)
         return {
             "status": "helper_timeout",
             "detail": (
                 "No response from the Accessibility helper. Query the same task ID before attempting any new submission."
-                if action == "submit"
+                if may_submit
                 else "No response from the Accessibility helper. Check that the Mac is unlocked before retrying."
             ),
-            "may_have_submitted": action == "submit",
+            "may_have_submitted": may_submit,
         }
     finally:
         if worker is None:
@@ -252,7 +270,8 @@ def submit(db, mode, args, existing):
         if not Path(raw_directory).is_absolute():
             raise ValueError("directory must be an absolute path")
         normalized_directory = str(Path(raw_directory).resolve(strict=False))
-    identity = [mode, args["message"], normalized_directory, args.get("timeout_seconds", 300)]
+    timeout = args.get("timeout_seconds", RESEARCH_TIMEOUT if mode == "research" else 300)
+    identity = [mode, args["message"], normalized_directory, timeout]
     model = args.get("model")
     if model is not None:
         identity.append(model)
@@ -296,7 +315,7 @@ def submit(db, mode, args, existing):
         "fingerprint": fingerprint,
         "marker": marker,
         "status": "submission_unknown",
-        "expires_at": time.time() + args.get("timeout_seconds", 300),
+        "expires_at": time.time() + timeout,
     }
     if model is not None:
         item["model"] = model
@@ -320,12 +339,59 @@ def submit(db, mode, args, existing):
     return expose(item)
 
 
+def start_research(db, item):
+    if item["mode"] != "research":
+        raise ValueError("This task_id does not belong to a Deep Research task")
+    if item["status"] in TERMINAL or item.get("research_start_requested"):
+        return expose(item)
+    if (item["status"] != "running" or item.get("phase") != "research_plan_ready"
+            or time.time() >= item["expires_at"]):
+        raise ValueError("Wait for gemini_get_result to report research_plan_ready before starting research")
+
+    item["research_start_requested"] = True
+    item["phase"] = "research_start_unconfirmed"
+    save(db, item)
+    observed = invoke_with_foreground_recovery(
+        "start_research", 20, mode=item["mode"], marker=item["marker"],
+        windowTitle=item.get("window_title"),
+    )
+    may_have_started = observed.pop("may_have_submitted", None)
+    if observed.get("status") in OBSERVED:
+        item.update(observed)
+    else:
+        item["code"] = observed.get("status", "unknown_helper_status")
+        item["detail"] = observed.get("detail", "Query the same task ID for the research status.")
+        if may_have_started is False:
+            item.pop("research_start_requested", None)
+            item["phase"] = "research_plan_ready"
+    save(db, item)
+    return expose(item)
+
+
 def get_result(db, item):
     if item["status"] in TERMINAL:
         return expose(item)
-    observed = invoke("query", 20, mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
+    request = dict(mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
+    if item["mode"] == "research":
+        request["researchStarted"] = item.get("research_start_requested", False)
+    observed = invoke("query", 20, **request)
     observed.pop("may_have_submitted", None)
     status = observed.get("status")
+    if item["mode"] == "research":
+        # The helper reports a visible Open control separately. Gemini can also
+        # open Canvas itself and show this acknowledgement in the chat.
+        opened_canvas = (
+            item.get("research_start_requested")
+            and status == "attention_required"
+            and observed.get("detail") == RESEARCH_CANVAS_ACKNOWLEDGEMENT
+        )
+        if status == "result_unavailable" or opened_canvas:
+            status = "completed"
+            observed.update(
+                status=status,
+                phase="research_report_ready",
+                detail="Gemini shows the research report in the original Gemini conversation.",
+            )
     expired = time.time() >= item["expires_at"]
     if status not in OBSERVED:
         if expired:
@@ -384,6 +450,8 @@ def call(name, args):
             return {"task_id": task_id, "status": "unknown_task"}
         if name == "gemini_get_result":
             return get_result(db, item)
+        if name == "gemini_start_research":
+            return start_research(db, item)
         if not args["confirmed"] or item["status"] not in {
             "timed_out", "submission_unknown", "conversation_not_found", "result_unavailable", "attention_required"
         }:
