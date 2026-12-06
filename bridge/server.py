@@ -37,6 +37,9 @@ ID = {"type": "string", "description": "Unique caller-provided ID. Reuse it for 
 MESSAGE = {"type": "string", "description": "Message or task for the signed-in Gemini Desktop app."}
 TIMEOUT = {"type": "integer", "minimum": 30, "maximum": 3600, "default": 300}
 RESEARCH_TIMEOUT = 1200
+RESEARCH_CANVAS_ACKNOWLEDGEMENT = (
+    "I've completed your research. Feel free to ask me follow-up questions or request changes."
+)
 MODEL = {
     "type": "string",
     "description": "Optional exact model label returned by gemini_list_models for the same mode. Use the entire label.",
@@ -374,11 +377,21 @@ def get_result(db, item):
     observed = invoke("query", 20, **request)
     observed.pop("may_have_submitted", None)
     status = observed.get("status")
-    if item["mode"] == "research" and status == "result_unavailable":
-        # The native research observer uses this only after the report's Open
-        # control appears. The report is ready even when its text is in Canvas.
-        status = "completed"
-        observed.update(status=status, phase="research_report_ready")
+    if item["mode"] == "research":
+        # The helper reports a visible Open control separately. Gemini can also
+        # open Canvas itself and show this acknowledgement in the chat.
+        opened_canvas = (
+            item.get("research_start_requested")
+            and status == "attention_required"
+            and observed.get("detail") == RESEARCH_CANVAS_ACKNOWLEDGEMENT
+        )
+        if status == "result_unavailable" or opened_canvas:
+            status = "completed"
+            observed.update(
+                status=status,
+                phase="research_report_ready",
+                detail="Gemini shows the research report in the original Gemini conversation.",
+            )
     expired = time.time() >= item["expires_at"]
     if status not in OBSERVED:
         if expired:

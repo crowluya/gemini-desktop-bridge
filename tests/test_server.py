@@ -145,6 +145,35 @@ class ServerTest(unittest.TestCase):
             next_chat = server.call("gemini_submit_chat", {"task_id": "next", "message": "Hello"})
             self.assertEqual(next_chat["status"], "running")
 
+    def test_research_completion_acknowledgement_requires_a_started_plan(self):
+        acknowledgement = {
+            "status": "attention_required",
+            "detail": "I've completed your research. Feel free to ask me follow-up questions or request changes.",
+        }
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery", return_value={"status": "running"},
+        ):
+            server.call("gemini_submit_research", {"task_id": "research", "message": "A question"})
+            with mock.patch.object(server, "invoke", return_value=acknowledgement.copy()):
+                result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["status"], "attention_required")
+
+            with mock.patch.object(
+                server, "invoke", return_value={"status": "running", "phase": "research_plan_ready"},
+            ):
+                server.call("gemini_get_result", {"task_id": "research"})
+            server.call("gemini_start_research", {"task_id": "research"})
+        with mock.patch.object(
+            server, "invoke", return_value={"status": "attention_required", "detail": "Review a dialog in Gemini."},
+        ):
+            result = server.call("gemini_get_result", {"task_id": "research"})
+        self.assertEqual(result["status"], "attention_required")
+        with mock.patch.object(server, "invoke", return_value=acknowledgement.copy()):
+            result = server.call("gemini_get_result", {"task_id": "research"})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["phase"], "research_report_ready")
+        self.assertNotIn("reply", result)
+
     def test_timeout_preserves_armed_file_until_exit_and_never_resubmits(self):
         helper = Path(self.tmp.name) / "fake.app"
         helper.mkdir()
