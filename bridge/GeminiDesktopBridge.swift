@@ -874,6 +874,7 @@ final class Gemini {
 
     private func selectResearchTool() throws {
         let unavailable = "Gemini did not expose the Deep Research tool in the current account and desktop app."
+        try activateGemini()
         let attach = try waitFor("deep_research_unavailable", unavailable, seconds: 4) {
             button(self.items(), ["附加", "Attach"])
         }
@@ -884,22 +885,34 @@ final class Gemini {
             let items = self.items()
             return button(items, researchNames) ?? button(items, moreNames)
         }
-        let research: AXUIElement
         if isMatchingButton(first, researchNames) {
-            research = first
+            try pressResearchItem(first, unavailable: unavailable)
         } else {
             try press(first)
-            research = try waitFor("deep_research_unavailable", unavailable, seconds: 4) {
+            if let research = try? waitFor("deep_research_unavailable", unavailable, seconds: 1.5, {
                 button(self.items(), researchNames)
+            }) {
+                try pressResearchItem(research, unavailable: unavailable)
+            } else {
+                // AppKit can display the submenu without exposing its children
+                // via AX. In the observed menu, opening More tools highlights
+                // the first entry. Confirm the research composer before sending.
+                guard button(items(), moreNames).map({ (attr($0, "AXSelected") as? Bool) == true }) == true else {
+                    throw BridgeError("deep_research_unavailable", unavailable)
+                }
+                try key(36)
             }
         }
+        _ = try waitFor("deep_research_not_selected", "Gemini did not confirm Deep Research mode.", seconds: 5) {
+            self.composer(self.items(), research: true)
+        }
+    }
+
+    private func pressResearchItem(_ research: AXUIElement, unavailable: String) throws {
         guard (attr(research, "AXEnabled") as? Bool) != false else {
             throw BridgeError("deep_research_unavailable", unavailable)
         }
         try press(research)
-        _ = try waitFor("deep_research_not_selected", "Gemini did not confirm Deep Research mode.", seconds: 5) {
-            self.composer(self.items(), research: true)
-        }
     }
 
     func submit() throws -> [String: Any] {
@@ -1027,7 +1040,7 @@ final class Gemini {
             result["status"] = "attention_required"
             result["detail"] = nodes(modal).filter { label($0, "AXRole") == "AXStaticText" }
                 .flatMap { labels($0) }.filter { !$0.isEmpty }.joined(separator: "\n")
-        } else if request.mode == "research", researchStartButton(turn.reply) != nil {
+        } else if request.mode == "research", stop == nil, researchStartButton(turn.reply) != nil {
             result["phase"] = request.researchStarted == true ? "research_start_unconfirmed" : "research_plan_ready"
         } else if request.mode == "research" {
             let open = turn.reply.contains { isMatchingButton($0, ["打开", "Open"]) }
@@ -1035,15 +1048,18 @@ final class Gemini {
                 "正在研究…", "正在研究网站…", "正在分析结果…", "正在创建报告…", "正在撰写报告…",
                 "Researching…", "Researching websites…", "Analyzing results…", "Creating your report…", "Writing your report…"
             ]
-            let progress = turn.reply.contains { !Set(labels($0)).isDisjoint(with: progressLabels) }
-            if request.researchStarted == true, stop == nil, open {
-                if let copy, let reply = replyText(copy) {
-                    result["status"] = "completed"
-                    result["reply"] = reply
-                } else {
-                    result["status"] = "result_unavailable"
-                    result["detail"] = "Gemini shows the research report. Open it in Gemini to view the full content."
+            let progress = turn.reply.contains { item in
+                labels(item).contains { value in
+                    progressLabels.contains(value) || value.hasPrefix("正在研究 ") ||
+                        (value.hasPrefix("Researching ") && value.contains("website"))
                 }
+            }
+            if request.researchStarted == true, stop == nil, open {
+                result["status"] = "result_unavailable"
+                result["detail"] = "Gemini shows the research report. Open it in Gemini to view the full content."
+            } else if stop == nil, !progress, let copy, let reply = replyText(copy) {
+                result["status"] = "attention_required"
+                result["detail"] = reply
             } else if request.researchStarted == true {
                 result["phase"] = progress || stop != nil ? "researching" : "research_start_unconfirmed"
             } else {
