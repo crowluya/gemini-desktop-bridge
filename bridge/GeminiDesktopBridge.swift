@@ -12,6 +12,7 @@ struct Request: Decodable {
     let marker: String?
     let continueMarker: String?
     let windowTitle: String?
+    let researchStarted: Bool?
     let deadline: TimeInterval
 }
 
@@ -391,10 +392,15 @@ final class Gemini {
         }
     }
 
-    private func composer(_ items: [AXUIElement]) -> AXUIElement? {
-        let names = request.mode == "chat"
-            ? ["问问 Gemini", "Ask Gemini"]
-            : ["分配任务", "描述任务", "Assign a task", "Describe a task"]
+    private func composer(_ items: [AXUIElement], research: Bool = false) -> AXUIElement? {
+        let names: [String]
+        if research {
+            names = ["你想研究什么？", "What do you want to research?"]
+        } else if request.mode == "chat" || request.mode == "research" {
+            names = ["问问 Gemini", "Ask Gemini"]
+        } else {
+            names = ["分配任务", "描述任务", "Assign a task", "Describe a task"]
+        }
         if let matched = items.first(where: {
             label($0, "AXRole") == "AXTextArea" && !Set(labels($0)).isDisjoint(with: names)
         }) {
@@ -609,7 +615,8 @@ final class Gemini {
             throw BridgeError("new_chat_missing", "Gemini did not expose New chat. Check whether you are signed in.")
         }
         try press(newChat)
-        let modeButton = request.mode == "chat" ? "chat-input-mode-ask" : "chat-input-mode-assign"
+        let modeButton = request.mode == "chat" || request.mode == "research"
+            ? "chat-input-mode-ask" : "chat-input-mode-assign"
         try press(matchingButton([modeButton]))
         _ = try waitFor("mode_missing", "Gemini did not enter the requested mode.", seconds: 5) {
             self.composer(self.items())
@@ -865,6 +872,36 @@ final class Gemini {
         ]
     }
 
+    private func selectResearchTool() throws {
+        let unavailable = "Gemini did not expose the Deep Research tool in the current account and desktop app."
+        let attach = try waitFor("deep_research_unavailable", unavailable, seconds: 4) {
+            button(self.items(), ["附加", "Attach"])
+        }
+        try press(attach)
+        let researchNames = ["Deep Research", "深度研究"]
+        let moreNames = ["More tools", "更多工具"]
+        let first = try waitFor("deep_research_unavailable", unavailable, seconds: 4) {
+            let items = self.items()
+            return button(items, researchNames) ?? button(items, moreNames)
+        }
+        let research: AXUIElement
+        if isMatchingButton(first, researchNames) {
+            research = first
+        } else {
+            try press(first)
+            research = try waitFor("deep_research_unavailable", unavailable, seconds: 4) {
+                button(self.items(), researchNames)
+            }
+        }
+        guard (attr(research, "AXEnabled") as? Bool) != false else {
+            throw BridgeError("deep_research_unavailable", unavailable)
+        }
+        try press(research)
+        _ = try waitFor("deep_research_not_selected", "Gemini did not confirm Deep Research mode.", seconds: 5) {
+            self.composer(self.items(), research: true)
+        }
+    }
+
     func submit() throws -> [String: Any] {
         guard let message = request.message, let marker = request.marker else {
             throw BridgeError("invalid_request", "The message and task marker are required.")
@@ -874,18 +911,24 @@ final class Gemini {
         } else {
             try prepareComposer()
         }
-        let model = try request.model.map { try chooseModel($0).selected } ?? selectedModel(in: readModels())
-        if request.continueMarker == nil, let directory = request.directory {
-            try selectFolder(directory)
-            guard try selectedModel(in: readModels()) == model else {
-                throw BridgeError("model_not_selected", "Gemini changed the selected model after attaching the folder.")
+        let research = request.mode == "research"
+        if research {
+            try selectResearchTool()
+        } else {
+            let model = try request.model.map { try chooseModel($0).selected } ?? selectedModel(in: readModels())
+            if request.continueMarker == nil, let directory = request.directory {
+                try selectFolder(directory)
+                guard try selectedModel(in: readModels()) == model else {
+                    throw BridgeError("model_not_selected", "Gemini changed the selected model after attaching the folder.")
+                }
             }
         }
         let items = self.items()
         try checkForSheet(items)
         let attached = request.continueMarker != nil ? true : (request.directory.map { currentFolderIsNamed(folderNames(for: $0), items) } ?? true)
         let conversationMatches = request.continueMarker.map { hasMarker($0) } ?? true
-        guard let input = composer(items), attached, conversationMatches, button(items, ["stop_button"]) == nil else {
+        guard let input = composer(items, research: research), attached, conversationMatches,
+              button(items, ["stop_button"]) == nil else {
             throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
         }
         let normalizedMessage = message.replacingOccurrences(of: "\r\n", with: "\n")
@@ -895,7 +938,7 @@ final class Gemini {
         if set != .success || label(input, "AXValue") != prompt {
             try activateGemini()
             try checkForSheet(self.items())
-            guard composer(self.items()).map({ CFEqual($0, input) }) == true else {
+            guard composer(self.items(), research: research).map({ CFEqual($0, input) }) == true else {
                 throw BridgeError("composer_changed", "The Gemini composer changed before pasting.")
             }
             _ = AXUIElementSetAttributeValue(input, "AXFocused" as CFString, kCFBooleanTrue)
@@ -904,7 +947,7 @@ final class Gemini {
         }
         let send = try matchingButton(["send_button"])
         guard label(input, "AXValue") == prompt,
-              composer(self.items()).map({ CFEqual($0, input) }) == true,
+              composer(self.items(), research: research).map({ CFEqual($0, input) }) == true,
               request.continueMarker.map({ hasMarker($0) }) ?? true else {
             throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
         }
@@ -919,29 +962,60 @@ final class Gemini {
         }
     }
 
+    private func submittedTurn(_ items: [AXUIElement], marker: String) -> (index: Int, reply: ArraySlice<AXUIElement>)? {
+        guard let index = items.firstIndex(where: {
+            label($0, "AXRole") == "AXHeading" && labels($0).contains { $0.hasPrefix(marker) }
+        }) else { return nil }
+        let tail = items.dropFirst(index + 1)
+        let nextPrompt = tail.firstIndex {
+            label($0, "AXRole") == "AXHeading" && labels($0).contains { $0.hasPrefix("[Gemini Bridge ") }
+        }
+        return (index, nextPrompt.map { tail[..<$0] } ?? tail)
+    }
+
+    private func researchStartButton(_ turn: ArraySlice<AXUIElement>) -> AXUIElement? {
+        let matches = turn.filter {
+            isMatchingButton($0, ["开始研究", "Start research"]) &&
+                (attr($0, "AXEnabled") as? Bool) != false
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    func startResearch() throws -> [String: Any] {
+        guard request.mode == "research", let marker = request.marker else {
+            throw BridgeError("invalid_request", "A Deep Research task marker is required.")
+        }
+        _ = try focusMainWindow()
+        guard try reopenConversation(marker: marker), let main = mainWindow() else {
+            throw BridgeError("conversation_not_found", "Open the original Deep Research conversation and query the same task ID.")
+        }
+        let items = nodes(main)
+        try checkForSheet(items)
+        guard let turn = submittedTurn(items, marker: marker),
+              let start = researchStartButton(turn.reply) else {
+            throw BridgeError("research_plan_unavailable", "Gemini does not show an enabled Start research button for this task.")
+        }
+        try Data().write(to: armedURL, options: .atomic)
+        try press(start)
+        return ["status": "running", "phase": "research_start_unconfirmed", "window_title": label(main)]
+    }
+
     private func observation(marker: String) -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let items = nodes(main)
-        guard let promptIndex = items.firstIndex(where: {
-            label($0, "AXRole") == "AXHeading" && labels($0).contains { $0.hasPrefix(marker) }
-        }) else { return nil }
+        guard let turn = submittedTurn(items, marker: marker) else { return nil }
         let toolbar = items.first { label($0, "AXRole") == "AXToolbar" }.map { nodes($0) } ?? []
         let failed = button(toolbar, ["失败", "任务失败", "Failed", "Canceled", "Cancelled", "已取消"])
         let complete = button(toolbar, ["已完成", "Completed", "Done"])
         let stop = button(items, ["stop_button"])
-        let prompt = items[promptIndex]
+        let prompt = items[turn.index]
         // Older virtualized rows can omit AXParent even when they remain in AXChildren.
-        let promptRow = ancestorRow(prompt) ?? items[..<promptIndex].reversed().first { candidate in
+        let promptRow = ancestorRow(prompt) ?? items[..<turn.index].reversed().first { candidate in
             label(candidate, "AXRole") == "AXRow" && nodes(candidate).contains { child in
                 label(child, "AXRole") == "AXHeading" && labels(child).contains { $0.hasPrefix(marker) }
             }
         }
-        let tail = items.dropFirst(promptIndex + 1)
-        let nextPrompt = tail.firstIndex {
-            label($0, "AXRole") == "AXHeading" && labels($0).contains { $0.hasPrefix("[Gemini Bridge ") }
-        }
-        let turnItems = nextPrompt.map { tail[..<$0] } ?? tail
-        let copy = turnItems.last { item in
+        let copy = turn.reply.last { item in
             guard isMatchingButton(item, ["copy-button"]), let row = ancestorRow(item) else { return false }
             return promptRow.map { !CFEqual($0, row) } ?? false
         }
@@ -949,6 +1023,32 @@ final class Gemini {
         if failed != nil {
             result["status"] = "task_failed"
             result["detail"] = failed.map { labels($0).filter { !$0.isEmpty }.joined(separator: " ") }
+        } else if request.mode == "research", let modal = items.first(where: { label($0, "AXRole") == "AXSheet" }) {
+            result["status"] = "attention_required"
+            result["detail"] = nodes(modal).filter { label($0, "AXRole") == "AXStaticText" }
+                .flatMap { labels($0) }.filter { !$0.isEmpty }.joined(separator: "\n")
+        } else if request.mode == "research", researchStartButton(turn.reply) != nil {
+            result["phase"] = request.researchStarted == true ? "research_start_unconfirmed" : "research_plan_ready"
+        } else if request.mode == "research" {
+            let open = turn.reply.contains { isMatchingButton($0, ["打开", "Open"]) }
+            let progressLabels = [
+                "正在研究…", "正在研究网站…", "正在分析结果…", "正在创建报告…", "正在撰写报告…",
+                "Researching…", "Researching websites…", "Analyzing results…", "Creating your report…", "Writing your report…"
+            ]
+            let progress = turn.reply.contains { !Set(labels($0)).isDisjoint(with: progressLabels) }
+            if request.researchStarted == true, stop == nil, open {
+                if let copy, let reply = replyText(copy) {
+                    result["status"] = "completed"
+                    result["reply"] = reply
+                } else {
+                    result["status"] = "result_unavailable"
+                    result["detail"] = "Gemini shows the research report. Open it in Gemini to view the full content."
+                }
+            } else if request.researchStarted == true {
+                result["phase"] = progress || stop != nil ? "researching" : "research_start_unconfirmed"
+            } else {
+                result["phase"] = "planning"
+            }
         } else if stop == nil && (complete != nil || (request.mode == "chat" && copy != nil)) {
             if let copy, let reply = replyText(copy) {
                 result["status"] = "completed"
@@ -1056,6 +1156,7 @@ do {
         let gemini = try Gemini(request, armedURL: armedURL)
         switch request.action {
         case "submit": result = try gemini.submit()
+        case "start_research": result = try gemini.startResearch()
         case "models": result = try gemini.listModels()
         case "quota": result = try gemini.usageQuota()
         case "query": result = try gemini.query()

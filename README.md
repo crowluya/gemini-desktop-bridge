@@ -35,6 +35,8 @@ agy mcp list
 | --- | --- | --- |
 | `gemini_submit_task` | `task_id`、`message`，新建时必填 `directory`，可选 `continue_from_task_id`、`timeout_seconds`、`model` | 新建任务并选择真实目录，或通过 `continue_from_task_id` 在原任务会话中继续追问。仅传入用户已同意交给 Gemini 的最小必要目录。 |
 | `gemini_submit_chat` | `task_id`、`message`，可选 `continue_from_task_id`、`timeout_seconds`、`model` | 以普通对话模式新建会话，或通过 `continue_from_task_id` 在原对话中继续发送消息。 |
+| `gemini_submit_research` | `task_id`、`message`，可选 `timeout_seconds` | 在新对话中启用 Gemini 的 Deep Research 工具并提交研究题目。默认等待上限为 1200 秒。 |
+| `gemini_start_research` | `task_id` | 当同一任务的 `phase` 是 `research_plan_ready` 时，点击 Gemini 的「开始研究」。 |
 | `gemini_list_models` | `mode`（`chat` 或 `task`） | 空闲时实时打开该模式的模型菜单，只返回当前账号可切换到的模型及其完整标签，并标记当前选中项。 |
 | `gemini_get_result` | `task_id` | 返回当前状态或完整回复。建议每隔 3–5 秒查询。 |
 | `gemini_get_weekly_quota` | 无 | 读取 Gemini 设置中的五小时与每周用量、剩余比例及重置时间。 |
@@ -52,6 +54,12 @@ agy mcp list
 指定模型时先调用 `gemini_list_models`，再将可用条目的完整 `label` 填为 `model`。提交时通过 Gemini 的「下一个模型」快捷键切换，跳过带锁的升级入口。不可用的标签会在附加目录和发送前返回 `model_unavailable`。省略模型时先确认 Gemini 的当前选择可用。模型列表会随账户和模式变化。查询会切换到一个新的空白输入页，且不会发送消息。
 
 任务提示中会带一个短标记供桥接核对会话。任务记录和已完成回复保存在 `~/Library/Application Support/Gemini Desktop Bridge/tasks.sqlite3`，其父目录仅本用户有访问权。Gemini Desktop 的注册目录和历史由 Gemini 自身管理。桥接依赖 Gemini 当前的辅助功能控件，中文界面已实测。Gemini 界面变化可能导致控件诊断状态，修改配置前可先运行 `gemini_health`。
+
+### 深度研究
+
+调用 `gemini_submit_research` 后，用同一个任务 ID 轮询 `gemini_get_result`。看到 `research_plan_ready` 后调用 `gemini_start_research`，然后继续轮询。若返回 `research_start_unconfirmed`，继续查询原 ID。该状态下重复调用不会再次点击「开始研究」。
+
+若当前 Gemini 界面未提供深度研究入口，工具会返回 `not_submitted` 和相应诊断。若报告已生成但桥接无法读取内容，请在 Gemini 的原研究会话打开报告。
 
 ## Antigravity 分工
 
