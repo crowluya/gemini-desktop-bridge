@@ -374,6 +374,11 @@ def get_result(db, item):
     observed = invoke("query", 20, **request)
     observed.pop("may_have_submitted", None)
     status = observed.get("status")
+    if item["mode"] == "research" and status == "result_unavailable":
+        # The native research observer uses this only after the report's Open
+        # control appears. The report is ready even when its text is in Canvas.
+        status = "completed"
+        observed.update(status=status, phase="research_report_ready")
     expired = time.time() >= item["expires_at"]
     if status not in OBSERVED:
         if expired:

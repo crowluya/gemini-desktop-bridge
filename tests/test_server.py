@@ -129,6 +129,22 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(result["status"], "not_submitted")
         self.assertEqual(result["code"], "deep_research_unavailable")
 
+    def test_native_research_report_is_terminal_without_a_chat_reply(self):
+        with mock.patch.object(
+            server, "invoke_with_foreground_recovery", return_value={"status": "running"},
+        ):
+            server.call("gemini_submit_research", {"task_id": "research", "message": "A question"})
+            with mock.patch.object(
+                server, "invoke",
+                return_value={"status": "result_unavailable", "detail": "Open the research report in Gemini."},
+            ):
+                result = server.call("gemini_get_result", {"task_id": "research"})
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["phase"], "research_report_ready")
+            self.assertNotIn("reply", result)
+            next_chat = server.call("gemini_submit_chat", {"task_id": "next", "message": "Hello"})
+            self.assertEqual(next_chat["status"], "running")
+
     def test_timeout_preserves_armed_file_until_exit_and_never_resubmits(self):
         helper = Path(self.tmp.name) / "fake.app"
         helper.mkdir()

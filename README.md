@@ -59,7 +59,7 @@ agy mcp list
 
 调用 `gemini_submit_research` 后，用同一个任务 ID 轮询 `gemini_get_result`。看到 `research_plan_ready` 后调用 `gemini_start_research`，然后继续轮询。若返回 `research_start_unconfirmed`，继续查询原 ID。该状态下重复调用不会再次点击「开始研究」。
 
-若当前 Gemini 界面未提供深度研究入口，工具会返回 `not_submitted` 和相应诊断。若报告已生成但桥接无法读取内容，请在 Gemini 的原研究会话打开报告。
+若当前 Gemini 界面未提供深度研究入口，工具会返回 `not_submitted` 和相应诊断。看到 `completed` 和 `research_report_ready` 后，可在 Gemini 的原研究会话打开报告。
 
 ## Antigravity 分工
 
